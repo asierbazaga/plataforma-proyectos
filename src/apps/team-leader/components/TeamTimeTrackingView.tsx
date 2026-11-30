@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   Info,
   X,
   Briefcase,
@@ -359,6 +360,8 @@ export const TeamTimeTrackingView: React.FC = () => {
   const [viewYear, setViewYear] = useState(initialDate.getFullYear());
   const [viewMonth, setViewMonth] = useState(initialDate.getMonth());
   const [historyView, setHistoryView] = useState<HistoryViewMode>(() => readHistoryViewMode());
+  const [weekToggles, setWeekToggles] = useState<Record<string, boolean>>({});
+  const [onlyTodayInCurrentWeek, setOnlyTodayInCurrentWeek] = useState<boolean>(true);
 
   const handleSelectHistoryView = (mode: HistoryViewMode) => {
     setHistoryView(mode);
@@ -838,6 +841,33 @@ export const TeamTimeTrackingView: React.FC = () => {
 
     return groups;
   }, [monthEntries, entries, currentWeekStart]);
+
+  const monthHasCurrentWeek = useMemo(
+    () => weekGroups.some((g) => g.isCurrentWeek),
+    [weekGroups]
+  );
+
+  const isWeekExpanded = (group: (typeof weekGroups)[number], idx: number): boolean => {
+    if (group.weekStart in weekToggles) return weekToggles[group.weekStart];
+    return monthHasCurrentWeek ? group.isCurrentWeek : idx === 0;
+  };
+
+  const toggleWeek = (weekStart: string, currentlyExpanded: boolean) => {
+    setWeekToggles((prev) => ({ ...prev, [weekStart]: !currentlyExpanded }));
+  };
+
+  const allWeeksExpanded =
+    weekGroups.length > 0 && weekGroups.every((g, idx) => isWeekExpanded(g, idx));
+
+  const handleToggleAllWeeks = () => {
+    if (allWeeksExpanded) {
+      setWeekToggles({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const g of weekGroups) next[g.weekStart] = true;
+      setWeekToggles(next);
+    }
+  };
 
   const calendarWeeks = useMemo(
     () => buildMonthCalendarWeeks(viewYear, viewMonth),
@@ -1949,6 +1979,31 @@ export const TeamTimeTrackingView: React.FC = () => {
               <span className="hidden sm:inline">{syncing ? 'Sincronizando...' : 'Sincronizar'}</span>
             </button>
 
+            {!loading && historyView !== 'calendar' && weekGroups.length > 1 && (
+              <button
+                type="button"
+                onClick={handleToggleAllWeeks}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold ${subCardBg} hover:border-cyan-500/50 transition-colors`}
+                title={
+                  allWeeksExpanded
+                    ? 'Plegar las semanas anteriores y dejar solo la semana actual'
+                    : 'Desplegar todas las semanas del mes'
+                }
+              >
+                {allWeeksExpanded ? (
+                  <>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                    <span>Plegar pasadas</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="w-3.5 h-3.5" />
+                    <span>Desplegar todo</span>
+                  </>
+                )}
+              </button>
+            )}
+
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -2406,19 +2461,25 @@ export const TeamTimeTrackingView: React.FC = () => {
                   <th className="py-3.5 px-4 min-w-[290px]">
                     {historyView === 'timeline' ? (
                       <div className="flex items-center gap-2.5">
-                        <span className="w-11 text-right flex-shrink-0">Entrada</span>
+                        <span className="w-14 pr-1 text-right flex-shrink-0">Entrada</span>
                         <div className="relative flex-1 h-4 font-mono text-[10px] font-semibold text-slate-500">
                           {timelineAxis.ticks.map((tick) => (
                             <span
                               key={tick.mins}
-                              className="absolute -translate-x-1/2 top-0 tabular-nums"
+                              className={`absolute top-0 tabular-nums ${
+                                tick.pct < 8
+                                  ? 'translate-x-0'
+                                  : tick.pct > 92
+                                  ? '-translate-x-full'
+                                  : '-translate-x-1/2'
+                              }`}
                               style={{ left: `${tick.pct}%` }}
                             >
                               {tick.label}
                             </span>
                           ))}
                         </div>
-                        <span className="w-12 flex-shrink-0">Salida</span>
+                        <span className="w-14 flex-shrink-0">Salida</span>
                       </div>
                     ) : (
                       'Tramos / Horario'
@@ -2435,26 +2496,48 @@ export const TeamTimeTrackingView: React.FC = () => {
                   isDark ? 'divide-slate-800/60' : 'divide-slate-200/80'
                 }`}
               >
-                {weekGroups.map((group) => {
+                {weekGroups.map((group, groupIdx) => {
                   const targetDenom = group.closedTargetMinutes > 0 ? group.closedTargetMinutes : 2400;
                   const weekProgressPct = Math.max(
                     0,
                     Math.min(100, Math.round((group.closedWorkedMinutes / targetDenom) * 100))
                   );
+                  const isExpanded = isWeekExpanded(group, groupIdx);
+                  const hasTodayEntry = group.entries.some((e) => e.entry_date === todayStr);
+                  const canFilterOnlyToday =
+                    group.isCurrentWeek && hasTodayEntry && group.entries.length > 1;
+                  const visibleEntries = !isExpanded
+                    ? []
+                    : canFilterOnlyToday && onlyTodayInCurrentWeek
+                    ? group.entries.filter((e) => e.entry_date === todayStr)
+                    : group.entries;
+                  const hiddenCurrentWeekCount = group.entries.length - visibleEntries.length;
 
                   return (
                     <React.Fragment key={group.weekStart}>
-                      {/* Separador semanal */}
+                      {/* Separador semanal plegable */}
                       <tr
-                        className={
-                          isDark
-                            ? 'bg-slate-950/65 text-slate-300'
-                            : 'bg-slate-100/80 text-slate-700'
+                        onClick={() => toggleWeek(group.weekStart, isExpanded)}
+                        aria-expanded={isExpanded}
+                        title={
+                          isExpanded
+                            ? 'Haz clic para plegar esta semana'
+                            : 'Haz clic para ver los días de esta semana'
                         }
+                        className={`cursor-pointer select-none transition-colors ${
+                          isDark
+                            ? 'bg-slate-950/65 hover:bg-slate-900/90 text-slate-300'
+                            : 'bg-slate-100/80 hover:bg-slate-200/70 text-slate-700'
+                        }`}
                       >
-                        <td colSpan={6} className="py-2 px-5">
+                        <td colSpan={6} className="py-2.5 px-5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              {isExpanded ? (
+                                <ChevronDown className="w-4 h-4 text-slate-400 flex-shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-4 h-4 text-slate-400 flex-shrink-0" />
+                              )}
                               {group.isCurrentWeek && (
                                 <span
                                   className={`px-2 py-0.5 rounded-md border text-[10px] font-extrabold uppercase ${
@@ -2466,43 +2549,85 @@ export const TeamTimeTrackingView: React.FC = () => {
                                   Esta semana
                                 </span>
                               )}
+                              {!isExpanded && hasTodayEntry && (
+                                <span
+                                  className={`px-2 py-0.5 rounded-md border text-[10px] font-extrabold uppercase ${
+                                    isDark
+                                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                      : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                  }`}
+                                >
+                                  Hoy
+                                </span>
+                              )}
                               <span className="font-bold">Semana · {group.rangeLabel}</span>
                               <span className="text-[11px] text-slate-400">
                                 ({group.weekDaysCount}{' '}
                                 {group.weekDaysCount === 1 ? 'día' : 'días'})
                               </span>
-                            </div>
-
-                            {group.hasClosedDay && (
-                              <div className="flex items-center gap-3">
-                                <span className="text-xs font-bold tabular-nums">
-                                  {formatDuration(group.closedWorkedMinutes)}{' '}
-                                  <span className="text-slate-400 font-semibold">
-                                    / {formatDuration(targetDenom)}
-                                  </span>
-                                </span>
-                                <div
-                                  className={`hidden sm:block w-20 h-1.5 rounded-full overflow-hidden ${
-                                    isDark ? 'bg-slate-800' : 'bg-slate-300'
+                              {isExpanded && canFilterOnlyToday && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOnlyTodayInCurrentWeek((prev) => !prev);
+                                  }}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold transition-colors ${
+                                    onlyTodayInCurrentWeek
+                                      ? isDark
+                                        ? 'bg-slate-800/90 text-cyan-300 border-cyan-500/35 hover:bg-slate-800'
+                                        : 'bg-white text-cyan-700 border-cyan-300 hover:bg-cyan-50'
+                                      : isDark
+                                      ? 'bg-slate-800/70 text-slate-300 border-slate-700 hover:text-white'
+                                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
                                   }`}
                                 >
+                                  {onlyTodayInCurrentWeek
+                                    ? `+ ${hiddenCurrentWeekCount} ${
+                                        hiddenCurrentWeekCount === 1 ? 'día más' : 'días más'
+                                      } esta semana`
+                                    : 'Dejar solo hoy'}
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-3">
+                              {!isExpanded && (
+                                <span className="hidden md:inline text-[11px] font-semibold text-slate-500">
+                                  Ver días
+                                </span>
+                              )}
+                              {group.hasClosedDay && (
+                                <>
+                                  <span className="text-xs font-bold tabular-nums">
+                                    {formatDuration(group.closedWorkedMinutes)}{' '}
+                                    <span className="text-slate-400 font-semibold">
+                                      / {formatDuration(targetDenom)}
+                                    </span>
+                                  </span>
                                   <div
-                                    className={`h-full rounded-full ${
-                                      group.closedBalanceMinutes >= 0
-                                        ? 'bg-emerald-500'
-                                        : 'bg-cyan-500'
+                                    className={`hidden sm:block w-20 h-1.5 rounded-full overflow-hidden ${
+                                      isDark ? 'bg-slate-800' : 'bg-slate-300'
                                     }`}
-                                    style={{ width: `${weekProgressPct}%` }}
-                                  />
-                                </div>
-                                {renderBalanceBadge(group.closedBalanceMinutes)}
-                              </div>
-                            )}
+                                  >
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        group.closedBalanceMinutes >= 0
+                                          ? 'bg-emerald-500'
+                                          : 'bg-cyan-500'
+                                      }`}
+                                      style={{ width: `${weekProgressPct}%` }}
+                                    />
+                                  </div>
+                                  {renderBalanceBadge(group.closedBalanceMinutes)}
+                                </>
+                              )}
+                            </div>
                           </div>
                         </td>
                       </tr>
 
-                      {group.entries.map((entry) => {
+                      {visibleEntries.map((entry) => {
                         const punches = getEntryPunches(entry);
                         const isToday = entry.entry_date === todayStr;
                         const rowOpenPunch = getOpenPunch(entry);
@@ -2669,7 +2794,7 @@ export const TeamTimeTrackingView: React.FC = () => {
                                 </span>
                               ) : historyView === 'timeline' ? (
                                 <div className="min-w-[290px] flex items-center gap-2.5">
-                                  <span className="w-11 text-right font-mono text-[11px] font-bold tabular-nums flex-shrink-0">
+                                  <span className="w-14 pr-1 text-right font-mono text-[11px] font-bold tabular-nums flex-shrink-0">
                                     {firstStart || '—'}
                                   </span>
 
@@ -2746,7 +2871,7 @@ export const TeamTimeTrackingView: React.FC = () => {
                                   </div>
 
                                   <span
-                                    className={`w-12 font-mono text-[11px] font-bold tabular-nums flex-shrink-0 ${
+                                    className={`w-14 font-mono text-[11px] font-bold tabular-nums flex-shrink-0 ${
                                       isRowOpen
                                         ? isRowOnPause
                                           ? 'text-amber-400'
