@@ -16,6 +16,10 @@ import {
   X,
   Briefcase,
   RefreshCw,
+  Calendar,
+  List,
+  BarChart2,
+  MessageSquare,
 } from 'lucide-react';
 import { useAuth } from '../../../context/AuthContext';
 import { useTheme } from '../../../context/ThemeContext';
@@ -176,6 +180,150 @@ function formatMonthYear(year: number, monthIndex: number): string {
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
+type HistoryViewMode = 'timeline' | 'chips' | 'calendar';
+
+const HISTORY_VIEW_STORAGE_KEY = 'mecalux_time_history_view_v1';
+
+function readHistoryViewMode(): HistoryViewMode {
+  try {
+    const val = localStorage.getItem(HISTORY_VIEW_STORAGE_KEY);
+    if (val === 'timeline' || val === 'chips' || val === 'calendar') return val;
+  } catch {
+    // Ignorar errores de almacenamiento
+  }
+  return 'timeline';
+}
+
+function formatDateParts(dateStr: string): {
+  weekdayShort: string;
+  dayNum: string;
+  monthShort: string;
+  dayOfWeek: number;
+} {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const date = new Date(y, m - 1, d);
+  const weekdayRaw = date
+    .toLocaleDateString('es-ES', { weekday: 'short' })
+    .replace('.', '')
+    .toUpperCase();
+  const monthRaw = date.toLocaleDateString('es-ES', { month: 'short' }).replace('.', '');
+  const monthShort = monthRaw.charAt(0).toUpperCase() + monthRaw.slice(1);
+  return {
+    weekdayShort: weekdayRaw,
+    dayNum: String(d).padStart(2, '0'),
+    monthShort,
+    dayOfWeek: date.getDay(),
+  };
+}
+
+function formatWeekRangeLabel(weekStart: string, friday: string): string {
+  const [sy, sm, sd] = weekStart.split('-').map(Number);
+  const [fy, fm, fd] = friday.split('-').map(Number);
+  const startDate = new Date(sy, sm - 1, sd);
+  const fridayDate = new Date(fy, fm - 1, fd);
+  const startMonth = startDate.toLocaleDateString('es-ES', { month: 'short' }).replace('.', '');
+  const endMonth = fridayDate.toLocaleDateString('es-ES', { month: 'short' }).replace('.', '');
+  const capStart = startMonth.charAt(0).toUpperCase() + startMonth.slice(1);
+  const capEnd = endMonth.charAt(0).toUpperCase() + endMonth.slice(1);
+  if (sm === fm && sy === fy) {
+    return `${sd}–${fd} ${capEnd}`;
+  }
+  return `${sd} ${capStart} – ${fd} ${capEnd}`;
+}
+
+interface VisualSegment {
+  id: string;
+  kind: 'work' | 'pause' | 'gap';
+  start: string;
+  end: string | null;
+  startMins: number;
+  endMins: number | null;
+  durationMins: number;
+  isOpen: boolean;
+  label?: string;
+}
+
+function buildVisualSegments(punches: TimePunch[], liveNowTime?: string): VisualSegment[] {
+  const segments: VisualSegment[] = [];
+  let prevEndMins: number | null = null;
+  let prevEndStr: string | null = null;
+
+  punches.forEach((p, idx) => {
+    const startMins = timeToMinutes(p.start);
+    if (startMins === null) return;
+
+    if (prevEndMins !== null && prevEndStr && startMins > prevEndMins) {
+      segments.push({
+        id: `gap-${idx}`,
+        kind: 'gap',
+        start: prevEndStr,
+        end: p.start,
+        startMins: prevEndMins,
+        endMins: startMins,
+        durationMins: startMins - prevEndMins,
+        isOpen: false,
+      });
+    }
+
+    const resolvedEnd = resolvePunchEnd(p.end);
+    const isOpen = !resolvedEnd;
+    const endStr = resolvedEnd ?? liveNowTime ?? null;
+    const endMins = endStr ? timeToMinutes(endStr) : null;
+    const durationMins =
+      endMins !== null && endMins > startMins ? endMins - startMins : 0;
+
+    segments.push({
+      id: p.id || `seg-${idx}`,
+      kind: getPunchType(p) === 'pause' ? 'pause' : 'work',
+      start: p.start,
+      end: endStr,
+      startMins,
+      endMins,
+      durationMins,
+      isOpen,
+      label: p.label,
+    });
+
+    if (endMins !== null && endStr && (prevEndMins === null || endMins > prevEndMins)) {
+      prevEndMins = endMins;
+      prevEndStr = endStr;
+    }
+  });
+
+  return segments;
+}
+
+interface CalendarWeekRow {
+  weekStart: string;
+  friday: string;
+  weekdays: string[];
+  weekendDates: string[];
+}
+
+function buildMonthCalendarWeeks(year: number, monthIndex: number): CalendarWeekRow[] {
+  const firstDayStr = formatLocalYMD(new Date(year, monthIndex, 1));
+  const lastDayStr = formatLocalYMD(new Date(year, monthIndex + 1, 0));
+  const firstWeekStart = getWeekInfo(firstDayStr).start;
+
+  const [sy, sm, sd] = firstWeekStart.split('-').map(Number);
+  let cursor = new Date(sy, sm - 1, sd);
+  const weeks: CalendarWeekRow[] = [];
+
+  while (formatLocalYMD(cursor) <= lastDayStr) {
+    const curStr = formatLocalYMD(cursor);
+    const info = getWeekInfo(curStr);
+    weeks.push({
+      weekStart: info.start,
+      friday: info.friday,
+      weekdays: info.weekdays,
+      weekendDates: [addLocalDays(cursor, 5), addLocalDays(cursor, 6)],
+    });
+    cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 7);
+  }
+
+  return weeks;
+}
+
 export const TeamTimeTrackingView: React.FC = () => {
   const { currentUser } = useAuth();
   const { isDark } = useTheme();
@@ -206,10 +354,20 @@ export const TeamTimeTrackingView: React.FC = () => {
     writeWeekFridayGoal(currentUser?.id, currentWeekStart, minutes);
   };
 
-  // Mes seleccionado para la tabla
+  // Mes seleccionado para la tabla y modo de visualización
   const initialDate = new Date();
   const [viewYear, setViewYear] = useState(initialDate.getFullYear());
   const [viewMonth, setViewMonth] = useState(initialDate.getMonth());
+  const [historyView, setHistoryView] = useState<HistoryViewMode>(() => readHistoryViewMode());
+
+  const handleSelectHistoryView = (mode: HistoryViewMode) => {
+    setHistoryView(mode);
+    try {
+      localStorage.setItem(HISTORY_VIEW_STORAGE_KEY, mode);
+    } catch {
+      // Ignorar errores de almacenamiento
+    }
+  };
 
   // Modal de registro/edición a posteriori
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -517,6 +675,174 @@ export const TeamTimeTrackingView: React.FC = () => {
       .filter((e) => e.entry_date.startsWith(monthPrefix))
       .sort((a, b) => b.entry_date.localeCompare(a.entry_date));
   }, [entries, viewYear, viewMonth]);
+
+  const entriesByDate = useMemo(() => {
+    const map = new Map<string, TimeEntry>();
+    for (const e of entries) {
+      map.set(e.entry_date, e);
+    }
+    return map;
+  }, [entries]);
+
+  const monthSummary = useMemo(() => {
+    let daysCount = 0;
+    let normalClosedCount = 0;
+    let specialDaysCount = 0;
+    let totalWorkedMinutes = 0;
+    let normalClosedWorked = 0;
+    let normalClosedBreaks = 0;
+    let monthBalanceMinutes = 0;
+    let hasTodayLiveInMonth = false;
+    let liveTodayMinutes = 0;
+
+    for (const e of monthEntries) {
+      daysCount += 1;
+      if (e.day_type !== 'normal') {
+        specialDaysCount += 1;
+      }
+      const worked = getWorkedMinutes(e);
+      const balance = getBalanceMinutes(e);
+      if (worked !== null) {
+        totalWorkedMinutes += worked;
+      } else if (e.entry_date === todayStr) {
+        const live = getWorkedMinutes(e, nowTime);
+        if (live !== null) {
+          hasTodayLiveInMonth = true;
+          liveTodayMinutes = live;
+        }
+      }
+      if (balance !== null) {
+        monthBalanceMinutes += balance;
+      }
+      if (e.day_type === 'normal' && worked !== null) {
+        normalClosedCount += 1;
+        normalClosedWorked += worked;
+        normalClosedBreaks += getBreakMinutes(e);
+      }
+    }
+
+    const avgDailyMinutes =
+      normalClosedCount > 0 ? Math.round(normalClosedWorked / normalClosedCount) : null;
+    const avgBreakMinutes =
+      normalClosedCount > 0 ? Math.round(normalClosedBreaks / normalClosedCount) : 0;
+
+    return {
+      daysCount,
+      normalClosedCount,
+      specialDaysCount,
+      totalWorkedMinutes,
+      hasTodayLiveInMonth,
+      liveTodayMinutes,
+      avgDailyMinutes,
+      avgBreakMinutes,
+      monthBalanceMinutes,
+    };
+  }, [monthEntries, todayStr, nowTime]);
+
+  const timelineAxis = useMemo(() => {
+    let minMins = 7 * 60 + 30; // 07:30 base
+    let maxMins = 18 * 60; // 18:00 base
+
+    for (const e of monthEntries) {
+      const isToday = e.entry_date === todayStr;
+      const segs = buildVisualSegments(getEntryPunches(e), isToday ? nowTime : undefined);
+      for (const s of segs) {
+        if (s.startMins < minMins) {
+          minMins = Math.max(0, Math.floor(s.startMins / 30) * 30);
+        }
+        if (s.endMins !== null && s.endMins > maxMins) {
+          maxMins = Math.min(1440, Math.ceil(s.endMins / 30) * 30);
+        }
+      }
+    }
+
+    const span = Math.max(60, maxMins - minMins);
+    const step = span > 780 ? 240 : 180;
+    const firstTick = Math.ceil(minMins / 60) * 60;
+    const ticks: { mins: number; label: string; pct: number }[] = [];
+    for (let t = firstTick; t <= maxMins; t += step) {
+      ticks.push({
+        mins: t,
+        label: minutesToTime(t),
+        pct: ((t - minMins) / span) * 100,
+      });
+    }
+
+    return { minMins, maxMins, span, ticks };
+  }, [monthEntries, todayStr, nowTime]);
+
+  const weekGroups = useMemo(() => {
+    const groups: {
+      weekStart: string;
+      friday: string;
+      rangeLabel: string;
+      isCurrentWeek: boolean;
+      entries: TimeEntry[];
+      closedWorkedMinutes: number;
+      closedTargetMinutes: number;
+      closedBalanceMinutes: number;
+      hasClosedDay: boolean;
+      hasOpenDay: boolean;
+      weekDaysCount: number;
+    }[] = [];
+    const byWeek = new Map<string, TimeEntry[]>();
+
+    for (const e of monthEntries) {
+      const ws = getWeekInfo(e.entry_date).start;
+      const list = byWeek.get(ws);
+      if (list) {
+        list.push(e);
+      } else {
+        byWeek.set(ws, [e]);
+      }
+    }
+
+    for (const [weekStart, list] of byWeek.entries()) {
+      const info = getWeekInfo(weekStart);
+      const weekAllEntries = entries.filter(
+        (e) => e.entry_date >= info.start && e.entry_date <= info.end
+      );
+      let closedWorkedMinutes = 0;
+      let closedTargetMinutes = 0;
+      let closedBalanceMinutes = 0;
+      let hasClosedDay = false;
+      let hasOpenDay = false;
+
+      for (const we of weekAllEntries) {
+        const worked = getWorkedMinutes(we);
+        const bal = getBalanceMinutes(we);
+        if (bal !== null) {
+          hasClosedDay = true;
+          closedBalanceMinutes += bal;
+          closedTargetMinutes += we.day_type === 'normal' ? we.target_minutes : 0;
+          if (worked !== null) closedWorkedMinutes += worked;
+        } else if (getOpenPunch(we)) {
+          hasOpenDay = true;
+        }
+      }
+
+      groups.push({
+        weekStart,
+        friday: info.friday,
+        rangeLabel: formatWeekRangeLabel(info.start, info.friday),
+        isCurrentWeek: weekStart === currentWeekStart,
+        entries: list,
+        closedWorkedMinutes,
+        closedTargetMinutes,
+        closedBalanceMinutes,
+        hasClosedDay,
+        hasOpenDay,
+        weekDaysCount: weekAllEntries.length,
+      });
+    }
+
+    return groups;
+  }, [monthEntries, entries, currentWeekStart]);
+
+  const calendarWeeks = useMemo(
+    () => buildMonthCalendarWeeks(viewYear, viewMonth),
+    [viewYear, viewMonth]
+  );
 
   const upsertAndMerge = async (
     payload: Parameters<typeof timeTrackingService.upsertEntry>[0],
@@ -1560,15 +1886,58 @@ export const TeamTimeTrackingView: React.FC = () => {
 
       {/* Histórico Mensual */}
       <div className={`rounded-3xl border overflow-hidden ${cardBg}`}>
-        <div className="p-5 border-b border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div
+          className={`p-5 border-b flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+            isDark ? 'border-slate-800/80' : 'border-slate-200'
+          }`}
+        >
           <div>
             <h3 className="text-base font-black">Registro mensual de fichajes</h3>
             <p className="text-xs text-slate-400">
-              Objetivo L-V: 8h/día (40h/semana). Haz clic en cualquier día para ajustar sus tramos.
+              Objetivo L-V: 8h/día (40h/semana). Haz clic en cualquier día para editarlo.
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Selector de modo visual */}
+            <div
+              className={`inline-flex items-center gap-0.5 p-1 rounded-xl border ${
+                isDark ? 'bg-slate-950/80 border-slate-800' : 'bg-slate-100 border-slate-200'
+              }`}
+              role="group"
+              aria-label="Modo de visualización del historial"
+            >
+              {(
+                [
+                  { id: 'timeline', label: 'Timeline', Icon: BarChart2 },
+                  { id: 'chips', label: 'Tramos', Icon: List },
+                  { id: 'calendar', label: 'Calendario', Icon: Calendar },
+                ] as const
+              ).map(({ id, label, Icon }) => {
+                const active = historyView === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => handleSelectHistoryView(id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                      active
+                        ? isDark
+                          ? 'bg-cyan-600 text-white shadow-sm'
+                          : 'bg-white text-slate-900 shadow-sm'
+                        : isDark
+                        ? 'text-slate-400 hover:text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
             <button
               type="button"
               onClick={() => refreshEntries(true)}
@@ -1577,30 +1946,440 @@ export const TeamTimeTrackingView: React.FC = () => {
               title="Sincronizar fichajes con la nube"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin text-cyan-400' : ''}`} />
-              <span>{syncing ? 'Sincronizando...' : 'Sincronizar'}</span>
+              <span className="hidden sm:inline">{syncing ? 'Sincronizando...' : 'Sincronizar'}</span>
             </button>
-            <button
-              onClick={handlePrevMonth}
-              className={`p-2 rounded-xl border ${subCardBg} hover:border-slate-600`}
-              title="Mes anterior"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <span className="min-w-[145px] text-center text-sm font-bold">
-              {formatMonthYear(viewYear, viewMonth)}
-            </span>
-            <button
-              onClick={handleNextMonth}
-              className={`p-2 rounded-xl border ${subCardBg} hover:border-slate-600`}
-              title="Mes siguiente"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handlePrevMonth}
+                className={`p-2 rounded-xl border ${subCardBg} hover:border-slate-600`}
+                title="Mes anterior"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <span className="min-w-[140px] text-center text-sm font-bold">
+                {formatMonthYear(viewYear, viewMonth)}
+              </span>
+              <button
+                type="button"
+                onClick={handleNextMonth}
+                className={`p-2 rounded-xl border ${subCardBg} hover:border-slate-600`}
+                title="Mes siguiente"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         </div>
 
+        {/* Tira de resumen mensual */}
+        {!loading && monthEntries.length > 0 && (
+          <div
+            className={`grid grid-cols-2 lg:grid-cols-4 border-b divide-y lg:divide-y-0 lg:divide-x ${
+              isDark
+                ? 'bg-slate-950/40 border-slate-800/80 divide-slate-800/70'
+                : 'bg-slate-50/80 border-slate-200 divide-slate-200'
+            }`}
+          >
+            <div className="px-5 py-3 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Días registrados
+                </div>
+                <div className="text-sm font-black tabular-nums mt-0.5">
+                  {monthSummary.daysCount} {monthSummary.daysCount === 1 ? 'día' : 'días'}
+                </div>
+              </div>
+              {monthSummary.specialDaysCount > 0 && (
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                    isDark
+                      ? 'bg-sky-500/10 text-sky-300 border-sky-500/25'
+                      : 'bg-sky-50 text-sky-700 border-sky-200'
+                  }`}
+                >
+                  {monthSummary.specialDaysCount} esp.
+                </span>
+              )}
+            </div>
+
+            <div className="px-5 py-3">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Total trabajado
+              </div>
+              <div className="flex flex-wrap items-baseline gap-1.5 mt-0.5">
+                <span className="text-sm font-black tabular-nums">
+                  {formatDuration(monthSummary.totalWorkedMinutes)}
+                </span>
+                {monthSummary.hasTodayLiveInMonth && (
+                  <span className="text-[10px] font-semibold text-cyan-400 tabular-nums">
+                    (+~{formatDuration(monthSummary.liveTodayMinutes)} hoy)
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="px-5 py-3">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Media diaria
+              </div>
+              <div className="flex flex-wrap items-baseline gap-2 mt-0.5">
+                <span className="text-sm font-black tabular-nums">
+                  {monthSummary.avgDailyMinutes !== null
+                    ? formatDuration(monthSummary.avgDailyMinutes)
+                    : '—'}
+                </span>
+                {monthSummary.normalClosedCount > 0 && (
+                  <span className="text-[10px] text-slate-400 tabular-nums">
+                    Pausa media {formatDuration(monthSummary.avgBreakMinutes)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="px-5 py-3 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Balance del mes
+                </div>
+                <div
+                  className={`text-sm font-black tabular-nums mt-0.5 ${
+                    monthSummary.monthBalanceMinutes > 0
+                      ? isDark
+                        ? 'text-emerald-400'
+                        : 'text-emerald-600'
+                      : monthSummary.monthBalanceMinutes < 0
+                      ? isDark
+                        ? 'text-rose-400'
+                        : 'text-rose-600'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {formatDuration(monthSummary.monthBalanceMinutes, true)}
+                </div>
+              </div>
+              {renderBalanceBadge(monthSummary.monthBalanceMinutes)}
+            </div>
+          </div>
+        )}
+
         {loading ? (
           <div className="p-10 text-center text-sm text-slate-400">Cargando fichajes...</div>
+        ) : historyView === 'calendar' ? (
+          <div className="p-4 sm:p-5 space-y-3">
+            {/* Cabecera L-V + Semana */}
+            <div className="hidden lg:grid lg:grid-cols-6 gap-2.5 px-1 text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+              <div>Lunes</div>
+              <div>Martes</div>
+              <div>Miércoles</div>
+              <div>Jueves</div>
+              <div className={isDark ? 'text-indigo-300' : 'text-indigo-600'}>Viernes</div>
+              <div className="text-right">Semana</div>
+            </div>
+
+            <div className="space-y-2.5">
+              {calendarWeeks.map((week) => {
+                const weekAllEntries = entries.filter(
+                  (e) => e.entry_date >= week.weekStart && e.entry_date <= addLocalDays(new Date(...(week.weekStart.split('-').map((n, i) => (i === 1 ? Number(n) - 1 : Number(n))) as [number, number, number])), 6)
+                );
+                let weekWorked = 0;
+                let weekTarget = 0;
+                let weekBalance = 0;
+                let weekHasClosed = false;
+
+                for (const we of weekAllEntries) {
+                  const w = getWorkedMinutes(we);
+                  const b = getBalanceMinutes(we);
+                  if (b !== null) {
+                    weekHasClosed = true;
+                    weekBalance += b;
+                    weekTarget += we.day_type === 'normal' ? we.target_minutes : 0;
+                    if (w !== null) weekWorked += w;
+                  }
+                }
+
+                const weekendEntries = week.weekendDates
+                  .map((d) => entriesByDate.get(d))
+                  .filter((e): e is TimeEntry => Boolean(e));
+
+                const weekTargetDenom = weekTarget > 0 ? weekTarget : 2400;
+                const weekPct = Math.max(
+                  0,
+                  Math.min(100, Math.round((weekWorked / weekTargetDenom) * 100))
+                );
+                const isThisWeek = week.weekStart === currentWeekStart;
+
+                return (
+                  <div key={week.weekStart} className="space-y-1.5">
+                    <div className="grid grid-cols-5 lg:grid-cols-6 gap-2">
+                      {week.weekdays.map((dateStr, idx) => {
+                        const entry = entriesByDate.get(dateStr);
+                        const [, mNum, dNum] = dateStr.split('-').map(Number);
+                        const inCurrentMonth = mNum - 1 === viewMonth;
+                        const isToday = dateStr === todayStr;
+                        const isFriday = idx === 4;
+
+                        if (!entry) {
+                          return (
+                            <button
+                              key={dateStr}
+                              type="button"
+                              onClick={() => openModalForNew(dateStr)}
+                              className={`group min-h-[88px] rounded-2xl border p-2.5 text-left flex flex-col justify-between transition-all ${
+                                !inCurrentMonth ? 'opacity-35' : ''
+                              } ${
+                                isToday
+                                  ? isDark
+                                    ? 'bg-cyan-500/10 border-cyan-500/40 hover:border-cyan-400'
+                                    : 'bg-cyan-50 border-cyan-300 hover:border-cyan-400'
+                                  : isDark
+                                  ? 'bg-slate-950/35 border-slate-800/70 hover:border-slate-600 hover:bg-slate-900/60'
+                                  : 'bg-slate-50/70 border-slate-200 hover:border-slate-300 hover:bg-white'
+                              }`}
+                              title={`Registrar fichaje del ${formatDisplayDate(dateStr)}`}
+                            >
+                              <div className="flex items-center justify-between w-full">
+                                <span
+                                  className={`text-xs font-bold tabular-nums ${
+                                    isToday
+                                      ? 'text-cyan-400'
+                                      : isFriday
+                                      ? isDark
+                                        ? 'text-indigo-300/80'
+                                        : 'text-indigo-600/80'
+                                      : 'text-slate-400'
+                                  }`}
+                                >
+                                  {dNum}
+                                </span>
+                                {isToday ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[9px] font-extrabold uppercase">
+                                    Hoy
+                                  </span>
+                                ) : (
+                                  <Plus className="w-3.5 h-3.5 text-slate-500 opacity-0 group-hover:opacity-100 transition-opacity" />
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-500/80 font-medium hidden sm:block">
+                                Sin fichar
+                              </div>
+                            </button>
+                          );
+                        }
+
+                        const punches = getEntryPunches(entry);
+                        const openP = getOpenPunch(entry);
+                        const isOpen = Boolean(openP);
+                        const isPauseOpen = openP ? getPunchType(openP) === 'pause' : false;
+                        const worked = getWorkedMinutes(entry, isToday ? nowTime : undefined);
+                        const closedBalance = getBalanceMinutes(entry);
+                        const firstStart = punches[0]?.start;
+                        const lastPunch = punches[punches.length - 1];
+                        const lastEnd = lastPunch ? resolvePunchEnd(lastPunch.end) : null;
+                        const target = entry.target_minutes || 480;
+                        const dayPct =
+                          worked !== null && entry.day_type === 'normal' && target > 0
+                            ? Math.max(0, Math.min(100, Math.round((worked / target) * 100)))
+                            : 0;
+
+                        const cardTone =
+                          isToday && isOpen
+                            ? isPauseOpen
+                              ? isDark
+                                ? 'bg-amber-500/10 border-amber-400/50'
+                                : 'bg-amber-50 border-amber-300'
+                              : isDark
+                              ? 'bg-emerald-500/10 border-emerald-400/50'
+                              : 'bg-emerald-50 border-emerald-300'
+                            : entry.day_type !== 'normal'
+                            ? isDark
+                              ? 'bg-slate-900/70 border-sky-500/35'
+                              : 'bg-sky-50/70 border-sky-300'
+                            : closedBalance !== null && closedBalance >= 0
+                            ? isDark
+                              ? 'bg-emerald-950/20 border-emerald-500/30 hover:border-emerald-400/60'
+                              : 'bg-emerald-50/60 border-emerald-200 hover:border-emerald-400'
+                            : closedBalance !== null && closedBalance < 0
+                            ? isDark
+                              ? 'bg-rose-950/20 border-rose-500/30 hover:border-rose-400/60'
+                              : 'bg-rose-50/60 border-rose-200 hover:border-rose-400'
+                            : isDark
+                            ? 'bg-slate-900/80 border-slate-700'
+                            : 'bg-white border-slate-200';
+
+                        return (
+                          <button
+                            key={dateStr}
+                            type="button"
+                            onClick={() => openModalForEntry(entry)}
+                            className={`min-h-[88px] rounded-2xl border p-2.5 text-left flex flex-col justify-between gap-1.5 transition-all ${
+                              !inCurrentMonth ? 'opacity-45' : ''
+                            } ${cardTone}`}
+                            title={entry.notes || `Editar ${formatDisplayDate(dateStr)}`}
+                          >
+                            <div className="flex items-center justify-between gap-1 w-full">
+                              <div className="flex items-center gap-1">
+                                <span className="text-xs font-black tabular-nums">{dNum}</span>
+                                {isToday && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${
+                                      isOpen && !isPauseOpen
+                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                        : isOpen && isPauseOpen
+                                        ? 'bg-amber-500/20 text-amber-300'
+                                        : 'bg-cyan-500/20 text-cyan-300'
+                                    }`}
+                                  >
+                                    Hoy
+                                  </span>
+                                )}
+                              </div>
+                              {entry.notes?.trim() && (
+                                <MessageSquare className="w-3 h-3 text-cyan-400 flex-shrink-0" />
+                              )}
+                            </div>
+
+                            {entry.day_type !== 'normal' && punches.length === 0 ? (
+                              <span
+                                className={`inline-block self-start px-1.5 py-0.5 rounded border text-[9px] font-bold ${
+                                  DAY_TYPE_STYLES[entry.day_type]
+                                }`}
+                              >
+                                {DAY_TYPE_LABELS[entry.day_type]}
+                              </span>
+                            ) : (
+                              <>
+                                <div className="space-y-1 w-full">
+                                  {firstStart && (
+                                    <div className="font-mono text-[10px] text-slate-400 truncate tabular-nums">
+                                      {firstStart}–{lastEnd || '…'}
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-xs font-black tabular-nums">
+                                      {worked !== null
+                                        ? `${isOpen ? '~' : ''}${formatDuration(worked)}`
+                                        : '—'}
+                                    </span>
+                                    {closedBalance !== null && (
+                                      <span
+                                        className={`text-[10px] font-extrabold tabular-nums ${
+                                          closedBalance > 0
+                                            ? 'text-emerald-400'
+                                            : closedBalance < 0
+                                            ? 'text-rose-400'
+                                            : 'text-slate-400'
+                                        }`}
+                                      >
+                                        {formatDuration(closedBalance, true)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {entry.day_type === 'normal' && target > 0 && (
+                                    <div
+                                      className={`h-1 w-full rounded-full overflow-hidden ${
+                                        isDark ? 'bg-slate-800' : 'bg-slate-200'
+                                      }`}
+                                    >
+                                      <div
+                                        className={`h-full rounded-full ${
+                                          isOpen
+                                            ? 'bg-cyan-400'
+                                            : dayPct >= 100
+                                            ? 'bg-emerald-500'
+                                            : 'bg-rose-400'
+                                        }`}
+                                        style={{ width: `${dayPct}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              </>
+                            )}
+                          </button>
+                        );
+                      })}
+
+                      {/* Resumen semanal en la 6ª columna (o barra inferior en móvil) */}
+                      <div
+                        className={`col-span-5 lg:col-span-1 rounded-2xl border p-2.5 flex lg:flex-col items-center lg:items-end justify-between gap-2 ${
+                          isThisWeek
+                            ? isDark
+                              ? 'bg-cyan-950/25 border-cyan-500/35'
+                              : 'bg-cyan-50/70 border-cyan-300'
+                            : isDark
+                            ? 'bg-slate-950/55 border-slate-800/80'
+                            : 'bg-slate-50 border-slate-200'
+                        }`}
+                      >
+                        <div className="text-left lg:text-right">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                            {isThisWeek ? 'Esta semana' : formatWeekRangeLabel(week.weekStart, week.friday)}
+                          </div>
+                          <div className="text-xs font-black tabular-nums mt-0.5">
+                            {weekHasClosed ? formatDuration(weekWorked) : '—'}
+                            {weekHasClosed && (
+                              <span className="text-[10px] font-semibold text-slate-400">
+                                {' '}
+                                / {formatDuration(weekTargetDenom)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center lg:flex-col lg:items-end gap-1.5">
+                          {weekHasClosed && (
+                            <>
+                              <div
+                                className={`w-16 h-1 rounded-full overflow-hidden ${
+                                  isDark ? 'bg-slate-800' : 'bg-slate-200'
+                                }`}
+                              >
+                                <div
+                                  className={`h-full rounded-full ${
+                                    weekBalance >= 0 ? 'bg-emerald-500' : 'bg-rose-400'
+                                  }`}
+                                  style={{ width: `${weekPct}%` }}
+                                />
+                              </div>
+                              {renderBalanceBadge(weekBalance)}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {weekendEntries.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 pl-1">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          Fin de semana:
+                        </span>
+                        {weekendEntries.map((we) => {
+                          const wWorked = getWorkedMinutes(we, we.entry_date === todayStr ? nowTime : undefined);
+                          return (
+                            <button
+                              key={we.id}
+                              type="button"
+                              onClick={() => openModalForEntry(we)}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold ${subCardBg} hover:border-cyan-500/50`}
+                            >
+                              <span className="capitalize">{formatDisplayDate(we.entry_date)}</span>
+                              {wWorked !== null && (
+                                <span className="text-cyan-400 tabular-nums">
+                                  {formatDuration(wWorked)}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         ) : monthEntries.length === 0 ? (
           <div className="p-10 text-center space-y-3">
             <p className="text-sm text-slate-400">
@@ -1618,314 +2397,627 @@ export const TeamTimeTrackingView: React.FC = () => {
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-800/80 text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                <tr
+                  className={`border-b text-[11px] font-extrabold uppercase tracking-wider text-slate-400 ${
+                    isDark ? 'border-slate-800/80' : 'border-slate-200'
+                  }`}
+                >
                   <th className="py-3.5 px-5">Fecha</th>
-                  <th className="py-3.5 px-4">Tramos / Horario</th>
-                  <th className="py-3.5 px-4">Pausas</th>
-                  <th className="py-3.5 px-4">Trabajado</th>
+                  <th className="py-3.5 px-4 min-w-[290px]">
+                    {historyView === 'timeline' ? (
+                      <div className="flex items-center gap-2.5">
+                        <span className="w-11 text-right flex-shrink-0">Entrada</span>
+                        <div className="relative flex-1 h-4 font-mono text-[10px] font-semibold text-slate-500">
+                          {timelineAxis.ticks.map((tick) => (
+                            <span
+                              key={tick.mins}
+                              className="absolute -translate-x-1/2 top-0 tabular-nums"
+                              style={{ left: `${tick.pct}%` }}
+                            >
+                              {tick.label}
+                            </span>
+                          ))}
+                        </div>
+                        <span className="w-12 flex-shrink-0">Salida</span>
+                      </div>
+                    ) : (
+                      'Tramos / Horario'
+                    )}
+                  </th>
+                  <th className="py-3.5 px-4 text-right">Pausas</th>
+                  <th className="py-3.5 px-4 text-right">Trabajado</th>
                   <th className="py-3.5 px-4">Balance</th>
-                  <th className="py-3.5 px-4">Notas</th>
                   <th className="py-3.5 px-5 text-right">Acciones</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60 text-sm">
-                {monthEntries.map((entry) => {
-                  const punches = getEntryPunches(entry);
-                  const isToday = entry.entry_date === todayStr;
-                  const rowOpenPunch = getOpenPunch(entry);
-                  const isRowOpen = Boolean(rowOpenPunch);
-                  const isRowOnPause = rowOpenPunch ? getPunchType(rowOpenPunch) === 'pause' : false;
-                  const isRowWorking = isRowOpen && !isRowOnPause;
-                  const breakMins = getBreakMinutes(entry, isToday ? nowTime : undefined);
-                  const worked = getWorkedMinutes(entry);
-                  const balance = getBalanceMinutes(entry);
-                  const indicativeWorked =
-                    worked === null && entry.day_type === 'normal'
-                      ? isToday
-                        ? getWorkedMinutes(entry, nowTime) ?? getClosedWorkedMinutes(entry)
-                        : getClosedWorkedMinutes(entry)
-                      : null;
-                  const indicativeBalance =
-                    balance === null && isToday && indicativeWorked !== null
-                      ? indicativeWorked - entry.target_minutes
-                      : null;
+              <tbody
+                className={`divide-y text-sm ${
+                  isDark ? 'divide-slate-800/60' : 'divide-slate-200/80'
+                }`}
+              >
+                {weekGroups.map((group) => {
+                  const targetDenom = group.closedTargetMinutes > 0 ? group.closedTargetMinutes : 2400;
+                  const weekProgressPct = Math.max(
+                    0,
+                    Math.min(100, Math.round((group.closedWorkedMinutes / targetDenom) * 100))
+                  );
 
                   return (
-                    <tr
-                      key={entry.id}
-                      className={`transition-colors ${
-                        isToday && isRowWorking
-                          ? 'today-row-working'
-                          : isToday && isRowOnPause
-                          ? 'today-row-paused'
-                          : isToday
-                          ? isDark
-                            ? 'bg-cyan-500/[0.05] hover:bg-cyan-500/[0.09]'
-                            : 'bg-cyan-50/70 hover:bg-cyan-50'
-                          : isDark
-                          ? 'hover:bg-slate-800/40'
-                          : 'hover:bg-slate-50'
-                      }`}
-                    >
-                      <td
-                        className={`py-3.5 px-5 whitespace-nowrap ${
-                          isToday
-                            ? `border-l-4 ${
-                                isRowWorking
-                                  ? 'border-l-emerald-400'
-                                  : isRowOnPause
-                                  ? 'border-l-amber-400'
-                                  : 'border-l-cyan-500/60'
-                              }`
-                            : ''
-                        }`}
+                    <React.Fragment key={group.weekStart}>
+                      {/* Separador semanal */}
+                      <tr
+                        className={
+                          isDark
+                            ? 'bg-slate-950/65 text-slate-300'
+                            : 'bg-slate-100/80 text-slate-700'
+                        }
                       >
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold capitalize">
-                            {formatDisplayDate(entry.entry_date)}
-                          </span>
-                          {isToday && (
-                            <span
-                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[10px] font-extrabold uppercase ${
-                                isRowWorking
-                                  ? isDark
-                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                                    : 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                                  : isRowOnPause
-                                  ? isDark
-                                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                                    : 'bg-amber-100 text-amber-800 border-amber-300'
-                                  : isDark
-                                  ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30'
-                                  : 'bg-cyan-100 text-cyan-800 border-cyan-300'
-                              }`}
-                            >
-                              {isRowOpen && (
-                                <span className="relative flex h-1.5 w-1.5">
-                                  <span
-                                    className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
-                                      isRowWorking ? 'bg-emerald-400' : 'bg-amber-400'
-                                    }`}
-                                  />
-                                  <span
-                                    className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
-                                      isRowWorking ? 'bg-emerald-500' : 'bg-amber-500'
-                                    }`}
-                                  />
+                        <td colSpan={6} className="py-2 px-5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 text-xs">
+                              {group.isCurrentWeek && (
+                                <span
+                                  className={`px-2 py-0.5 rounded-md border text-[10px] font-extrabold uppercase ${
+                                    isDark
+                                      ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                                      : 'bg-cyan-100 text-cyan-800 border-cyan-300'
+                                  }`}
+                                >
+                                  Esta semana
                                 </span>
                               )}
-                              Hoy
-                            </span>
-                          )}
-                          {entry.day_type !== 'normal' && (
-                            <span
-                              className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${
-                                DAY_TYPE_STYLES[entry.day_type]
-                              }`}
-                            >
-                              {DAY_TYPE_LABELS[entry.day_type]}
-                            </span>
-                          )}
-                        </div>
-                      </td>
+                              <span className="font-bold">Semana · {group.rangeLabel}</span>
+                              <span className="text-[11px] text-slate-400">
+                                ({group.weekDaysCount}{' '}
+                                {group.weekDaysCount === 1 ? 'día' : 'días'})
+                              </span>
+                            </div>
 
-                      <td
-                        className="py-3.5 px-4 font-mono text-xs cursor-pointer"
-                        onClick={() => openModalForEntry(entry)}
-                        title="Haz clic para editar los tramos de este día"
-                      >
-                        {entry.day_type !== 'normal' && punches.length === 0 ? (
-                          <span className="text-slate-500">—</span>
-                        ) : (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {punches.map((p, i) => {
-                              const isPause = getPunchType(p) === 'pause';
-                              const isPunchOpen = !resolvePunchEnd(p.end);
-                              const punchStyle = isPunchOpen
-                                ? isPause
-                                  ? isDark
-                                    ? 'bg-amber-500/20 border-amber-400/60 text-amber-200 shadow-sm shadow-amber-500/10'
-                                    : 'bg-amber-100 border-amber-400 text-amber-900'
-                                  : isDark
-                                  ? 'bg-emerald-500/15 border-emerald-400/55 text-emerald-200 shadow-sm shadow-emerald-500/10'
-                                  : 'bg-emerald-100 border-emerald-400 text-emerald-900'
-                                : isPause
-                                ? isDark
-                                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
-                                  : 'bg-amber-50 border-amber-300 text-amber-800'
-                                : isDark
-                                ? 'bg-slate-800/80 border-slate-700/60'
-                                : 'bg-slate-100 border-slate-300 text-slate-800';
-                              return (
-                                <span
-                                  key={p.id || i}
-                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${punchStyle}`}
-                                >
-                                  {isPause && <Coffee className="w-3 h-3 flex-shrink-0" />}
-                                  {isPause ? (
-                                    <span className="font-sans text-[10px] font-bold uppercase tracking-wide">
-                                      {p.label || 'Pausa'}:
-                                    </span>
-                                  ) : p.label ? (
-                                    <span className="font-sans text-[10px] font-bold text-cyan-400">
-                                      {p.label}:
-                                    </span>
-                                  ) : null}
-                                  <span>
-                                    {p.start} → {p.end || 'En curso'}
+                            {group.hasClosedDay && (
+                              <div className="flex items-center gap-3">
+                                <span className="text-xs font-bold tabular-nums">
+                                  {formatDuration(group.closedWorkedMinutes)}{' '}
+                                  <span className="text-slate-400 font-semibold">
+                                    / {formatDuration(targetDenom)}
                                   </span>
                                 </span>
-                              );
-                            })}
+                                <div
+                                  className={`hidden sm:block w-20 h-1.5 rounded-full overflow-hidden ${
+                                    isDark ? 'bg-slate-800' : 'bg-slate-300'
+                                  }`}
+                                >
+                                  <div
+                                    className={`h-full rounded-full ${
+                                      group.closedBalanceMinutes >= 0
+                                        ? 'bg-emerald-500'
+                                        : 'bg-cyan-500'
+                                    }`}
+                                    style={{ width: `${weekProgressPct}%` }}
+                                  />
+                                </div>
+                                {renderBalanceBadge(group.closedBalanceMinutes)}
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </td>
+                        </td>
+                      </tr>
 
-                      <td className="py-3.5 px-4 whitespace-nowrap text-xs text-slate-400">
-                        {entry.day_type === 'normal' ? formatDuration(breakMins) : '—'}
-                      </td>
+                      {group.entries.map((entry) => {
+                        const punches = getEntryPunches(entry);
+                        const isToday = entry.entry_date === todayStr;
+                        const rowOpenPunch = getOpenPunch(entry);
+                        const isRowOpen = Boolean(rowOpenPunch);
+                        const isRowOnPause = rowOpenPunch
+                          ? getPunchType(rowOpenPunch) === 'pause'
+                          : false;
+                        const isRowWorking = isRowOpen && !isRowOnPause;
+                        const breakMins = getBreakMinutes(entry, isToday ? nowTime : undefined);
+                        const worked = getWorkedMinutes(entry);
+                        const balance = getBalanceMinutes(entry);
+                        const indicativeWorked =
+                          worked === null && entry.day_type === 'normal'
+                            ? isToday
+                              ? getWorkedMinutes(entry, nowTime) ?? getClosedWorkedMinutes(entry)
+                              : getClosedWorkedMinutes(entry)
+                            : null;
+                        const indicativeBalance =
+                          balance === null && isToday && indicativeWorked !== null
+                            ? indicativeWorked - entry.target_minutes
+                            : null;
 
-                      <td className="py-3.5 px-4 whitespace-nowrap font-bold">
-                        {worked !== null ? (
-                          formatDuration(worked)
-                        ) : indicativeWorked !== null ? (
-                          <div className="leading-tight" title="Tiempo acumulado indicativo hasta ahora">
-                            <span className="text-cyan-400">~{formatDuration(indicativeWorked)}</span>
-                            <span className="block text-[10px] font-semibold text-slate-400">
-                              {isToday ? 'en curso' : 'sin cerrar'}
-                            </span>
-                          </div>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
+                        const dateParts = formatDateParts(entry.entry_date);
+                        const isFriday = dateParts.dayOfWeek === 5;
+                        const segments = buildVisualSegments(
+                          punches,
+                          isToday ? nowTime : undefined
+                        );
+                        const firstStart = punches[0]?.start || null;
+                        const lastPunch = punches[punches.length - 1];
+                        const lastResolvedEnd = lastPunch ? resolvePunchEnd(lastPunch.end) : null;
 
-                      <td className="py-3.5 px-4 whitespace-nowrap">
-                        <div className="flex flex-col items-start gap-0.5">
-                          {renderBalanceBadge(
-                            balance,
-                            false,
-                            isToday && isRowWorking
-                              ? 'working'
-                              : isToday && isRowOnPause
-                              ? 'pause'
-                              : undefined
-                          )}
-                          {isToday && isRowOpen && entry.day_type === 'normal' ? (
-                            showProjectedAt17 && todayLive?.projectedBalanceAt17 !== null ? (
-                              <span
-                                className={`text-[10px] font-bold ${
-                                  todayLive.projectedBalanceAt17 > 0
-                                    ? isDark
-                                      ? 'text-emerald-400'
-                                      : 'text-emerald-600'
-                                    : todayLive.projectedBalanceAt17 < 0
-                                    ? isDark
-                                      ? 'text-rose-400'
-                                      : 'text-rose-600'
-                                    : isDark
-                                    ? 'text-slate-400'
-                                    : 'text-slate-500'
-                                }`}
-                                title={`Saldo estimado si sales a las ${STANDARD_EXIT_LABEL} según los fichajes actuales`}
-                              >
-                                a las {STANDARD_EXIT_LABEL}:{' '}
-                                {formatDuration(todayLive.projectedBalanceAt17, true)}
-                              </span>
-                            ) : stats.isFridayEarlyGoalActive &&
-                              stats.todayIsFriday &&
-                              !stats.isFridayClosed ? (
-                              stats.fridayExitFor40h ? (
-                                <span
-                                  className={`text-[10px] font-bold ${
-                                    isDark ? 'text-cyan-400' : 'text-cyan-600'
-                                  }`}
-                                >
-                                  40h a las {stats.fridayExitFor40h}
-                                </span>
-                              ) : stats.fridayRemainingToday <= 0 ? (
-                                <span
-                                  className={`text-[10px] font-bold ${
-                                    isDark ? 'text-emerald-400' : 'text-emerald-600'
-                                  }`}
-                                >
-                                  40h cumplidas
-                                </span>
-                              ) : indicativeBalance !== null ? (
-                                <span
-                                  className={`text-[10px] font-bold ${
-                                    indicativeBalance > 0
-                                      ? isDark
-                                        ? 'text-emerald-400'
-                                        : 'text-emerald-600'
-                                      : indicativeBalance < 0
-                                      ? isDark
-                                        ? 'text-rose-400'
-                                        : 'text-rose-600'
-                                      : isDark
-                                      ? 'text-slate-400'
-                                      : 'text-slate-500'
-                                  }`}
-                                >
-                                  ahora: {formatDuration(indicativeBalance, true)}
-                                </span>
-                              ) : null
-                            ) : indicativeBalance !== null ? (
-                              <span
-                                className={`text-[10px] font-bold ${
-                                  indicativeBalance > 0
-                                    ? isDark
-                                      ? 'text-emerald-400'
-                                      : 'text-emerald-600'
-                                    : indicativeBalance < 0
-                                    ? isDark
-                                      ? 'text-rose-400'
-                                      : 'text-rose-600'
-                                    : isDark
-                                    ? 'text-slate-400'
-                                    : 'text-slate-500'
-                                }`}
-                              >
-                                ahora: {formatDuration(indicativeBalance, true)}
-                              </span>
-                            ) : null
-                          ) : (
-                            indicativeBalance !== null && (
-                              <span
-                                className={`text-[10px] font-bold ${
-                                  indicativeBalance >= 0 ? 'text-emerald-400' : 'text-slate-400'
-                                }`}
-                              >
-                                indicativo: {formatDuration(indicativeBalance, true)}
-                              </span>
-                            )
-                          )}
-                        </div>
-                      </td>
+                        const displayedWorked = worked ?? indicativeWorked;
+                        const workedPct =
+                          displayedWorked !== null &&
+                          entry.day_type === 'normal' &&
+                          entry.target_minutes > 0
+                            ? Math.max(
+                                0,
+                                Math.min(
+                                  100,
+                                  Math.round((displayedWorked / entry.target_minutes) * 100)
+                                )
+                              )
+                            : 0;
 
-                      <td className="py-3.5 px-4 text-xs text-slate-400 max-w-[200px] truncate">
-                        {entry.notes || '—'}
-                      </td>
-
-                      <td className="py-3.5 px-5 whitespace-nowrap text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <button
+                        return (
+                          <tr
+                            key={entry.id}
                             onClick={() => openModalForEntry(entry)}
-                            className="p-2 rounded-xl text-slate-400 hover:text-cyan-400 hover:bg-slate-800/70 transition-colors"
-                            title="Editar"
+                            className={`group cursor-pointer transition-colors ${
+                              isToday && isRowWorking
+                                ? 'today-row-working'
+                                : isToday && isRowOnPause
+                                ? 'today-row-paused'
+                                : isToday
+                                ? isDark
+                                  ? 'bg-cyan-500/[0.05] hover:bg-cyan-500/[0.09]'
+                                  : 'bg-cyan-50/70 hover:bg-cyan-50'
+                                : isDark
+                                ? 'hover:bg-slate-800/40'
+                                : 'hover:bg-slate-50'
+                            }`}
                           >
-                            <Edit3 className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => handleDeleteEntry(entry)}
-                            className="p-2 rounded-xl text-slate-400 hover:text-rose-400 hover:bg-slate-800/70 transition-colors"
-                            title="Eliminar"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
+                            <td
+                              className={`py-3 px-5 whitespace-nowrap ${
+                                isToday
+                                  ? `border-l-4 ${
+                                      isRowWorking
+                                        ? 'border-l-emerald-400'
+                                        : isRowOnPause
+                                        ? 'border-l-amber-400'
+                                        : 'border-l-cyan-500/60'
+                                    }`
+                                  : ''
+                              }`}
+                            >
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`inline-flex items-center justify-center w-9 py-0.5 rounded-md border text-[10px] font-extrabold tracking-wider ${
+                                    isFriday
+                                      ? isDark
+                                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                                        : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                      : isDark
+                                      ? 'bg-slate-800/80 text-slate-400 border-slate-700/70'
+                                      : 'bg-slate-100 text-slate-600 border-slate-200'
+                                  }`}
+                                >
+                                  {dateParts.weekdayShort}
+                                </span>
+                                <span className="font-bold tabular-nums">
+                                  {dateParts.dayNum} {dateParts.monthShort}
+                                </span>
+                                {isToday && (
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[10px] font-extrabold uppercase ${
+                                      isRowWorking
+                                        ? isDark
+                                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                          : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                        : isRowOnPause
+                                        ? isDark
+                                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                          : 'bg-amber-100 text-amber-800 border-amber-300'
+                                        : isDark
+                                        ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30'
+                                        : 'bg-cyan-100 text-cyan-800 border-cyan-300'
+                                    }`}
+                                  >
+                                    {isRowOpen && (
+                                      <span className="relative flex h-1.5 w-1.5">
+                                        <span
+                                          className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
+                                            isRowWorking ? 'bg-emerald-400' : 'bg-amber-400'
+                                          }`}
+                                        />
+                                        <span
+                                          className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
+                                            isRowWorking ? 'bg-emerald-500' : 'bg-amber-500'
+                                          }`}
+                                        />
+                                      </span>
+                                    )}
+                                    Hoy
+                                  </span>
+                                )}
+                                {entry.day_type !== 'normal' && (
+                                  <span
+                                    className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                                      DAY_TYPE_STYLES[entry.day_type]
+                                    }`}
+                                  >
+                                    {DAY_TYPE_LABELS[entry.day_type]}
+                                  </span>
+                                )}
+                                {entry.notes?.trim() && (
+                                  <span
+                                    title={entry.notes}
+                                    aria-label={`Nota: ${entry.notes}`}
+                                    className={`inline-flex items-center justify-center w-5 h-5 rounded-md border ${
+                                      isDark
+                                        ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30'
+                                        : 'bg-cyan-50 text-cyan-700 border-cyan-200'
+                                    }`}
+                                  >
+                                    <MessageSquare className="w-3 h-3" />
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td
+                              className="py-3 px-4"
+                              title="Haz clic para editar los tramos de este día"
+                            >
+                              {entry.day_type !== 'normal' && punches.length === 0 ? (
+                                <span
+                                  className={`inline-flex items-center px-2.5 py-1 rounded-lg border text-xs font-bold ${
+                                    DAY_TYPE_STYLES[entry.day_type]
+                                  }`}
+                                >
+                                  {DAY_TYPE_LABELS[entry.day_type]}
+                                </span>
+                              ) : historyView === 'timeline' ? (
+                                <div className="min-w-[290px] flex items-center gap-2.5">
+                                  <span className="w-11 text-right font-mono text-[11px] font-bold tabular-nums flex-shrink-0">
+                                    {firstStart || '—'}
+                                  </span>
+
+                                  <div
+                                    className={`relative flex-1 h-3.5 rounded-full overflow-hidden border ${
+                                      isDark
+                                        ? 'bg-slate-950/90 border-slate-800'
+                                        : 'bg-slate-100 border-slate-200'
+                                    }`}
+                                  >
+                                    {/* Guías horarias sutiles */}
+                                    {timelineAxis.ticks.map((tick) => (
+                                      <span
+                                        key={tick.mins}
+                                        className={`absolute top-0 bottom-0 w-px ${
+                                          isDark ? 'bg-slate-800/90' : 'bg-slate-300/70'
+                                        }`}
+                                        style={{ left: `${tick.pct}%` }}
+                                      />
+                                    ))}
+
+                                    {segments.map((seg) => {
+                                      const rawLeft =
+                                        ((seg.startMins - timelineAxis.minMins) /
+                                          timelineAxis.span) *
+                                        100;
+                                      const segEnd = seg.endMins ?? seg.startMins;
+                                      const rawRight =
+                                        ((segEnd - timelineAxis.minMins) / timelineAxis.span) *
+                                        100;
+                                      const clampedLeft = Math.max(0, Math.min(99, rawLeft));
+                                      const clampedRight = Math.max(
+                                        clampedLeft,
+                                        Math.min(100, rawRight)
+                                      );
+                                      const widthPct = Math.max(
+                                        1.2,
+                                        Math.min(100 - clampedLeft, clampedRight - clampedLeft)
+                                      );
+
+                                      const segTitle = `${
+                                        seg.kind === 'work'
+                                          ? seg.label || 'Trabajo'
+                                          : seg.kind === 'pause'
+                                          ? seg.label || 'Pausa'
+                                          : 'Pausa / sin fichar'
+                                      }: ${seg.start} → ${seg.end || 'En curso'} (${formatDuration(
+                                        seg.durationMins
+                                      )})`;
+
+                                      const barClass =
+                                        seg.kind === 'work'
+                                          ? seg.isOpen
+                                            ? 'bg-gradient-to-r from-emerald-500 to-teal-400 animate-pulse'
+                                            : 'bg-gradient-to-r from-cyan-500 to-sky-400'
+                                          : seg.kind === 'pause'
+                                          ? seg.isOpen
+                                            ? 'bg-amber-400 animate-pulse'
+                                            : 'bg-amber-400/85'
+                                          : 'bg-amber-400/50';
+
+                                      return (
+                                        <span
+                                          key={seg.id}
+                                          title={segTitle}
+                                          className={`absolute top-0.5 bottom-0.5 rounded-sm ${barClass}`}
+                                          style={{
+                                            left: `${clampedLeft}%`,
+                                            width: `${widthPct}%`,
+                                          }}
+                                        />
+                                      );
+                                    })}
+                                  </div>
+
+                                  <span
+                                    className={`w-12 font-mono text-[11px] font-bold tabular-nums flex-shrink-0 ${
+                                      isRowOpen
+                                        ? isRowOnPause
+                                          ? 'text-amber-400'
+                                          : 'text-emerald-400'
+                                        : ''
+                                    }`}
+                                  >
+                                    {lastResolvedEnd || (isRowOpen ? 'ahora' : '—')}
+                                  </span>
+                                </div>
+                              ) : (
+                                <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs">
+                                  {segments.map((seg) => {
+                                    if (seg.kind === 'pause' || seg.kind === 'gap') {
+                                      const pauseTitle = `${
+                                        seg.label || 'Pausa'
+                                      }: ${seg.start} → ${seg.end || 'En curso'} (${formatDuration(
+                                        seg.durationMins
+                                      )})`;
+                                      return (
+                                        <span
+                                          key={seg.id}
+                                          title={pauseTitle}
+                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-sans font-bold ${
+                                            seg.isOpen
+                                              ? isDark
+                                                ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                                                : 'bg-amber-100 border-amber-400 text-amber-900'
+                                              : isDark
+                                              ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                                              : 'bg-amber-50 border-amber-300 text-amber-800'
+                                          }`}
+                                        >
+                                          <Coffee className="w-3 h-3 flex-shrink-0" />
+                                          <span className="tabular-nums">
+                                            {seg.label ? `${seg.label} ` : ''}
+                                            {seg.isOpen
+                                              ? `${seg.start}→ahora`
+                                              : formatDuration(seg.durationMins)}
+                                          </span>
+                                        </span>
+                                      );
+                                    }
+
+                                    return (
+                                      <span
+                                        key={seg.id}
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border tabular-nums ${
+                                          seg.isOpen
+                                            ? isDark
+                                              ? 'bg-emerald-500/15 border-emerald-400/55 text-emerald-200'
+                                              : 'bg-emerald-100 border-emerald-400 text-emerald-900'
+                                            : isDark
+                                            ? 'bg-slate-800/80 border-slate-700/60'
+                                            : 'bg-slate-100 border-slate-300 text-slate-800'
+                                        }`}
+                                      >
+                                        {seg.label && (
+                                          <span className="font-sans text-[10px] font-bold text-cyan-400">
+                                            {seg.label}:
+                                          </span>
+                                        )}
+                                        <span>
+                                          {seg.start} → {seg.isOpen ? 'En curso' : seg.end}
+                                        </span>
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </td>
+
+                            <td
+                              className={`py-3 px-4 whitespace-nowrap text-right text-xs tabular-nums ${
+                                entry.day_type === 'normal' && breakMins > 0
+                                  ? 'text-amber-400/90 font-semibold'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {entry.day_type === 'normal' ? formatDuration(breakMins) : '—'}
+                            </td>
+
+                            <td className="py-3 px-4 whitespace-nowrap text-right font-bold tabular-nums">
+                              {worked !== null ? (
+                                <div className="inline-flex flex-col items-end gap-1">
+                                  <span>{formatDuration(worked)}</span>
+                                  {entry.day_type === 'normal' && entry.target_minutes > 0 && (
+                                    <div
+                                      className={`w-16 h-1 rounded-full overflow-hidden ${
+                                        isDark ? 'bg-slate-800' : 'bg-slate-200'
+                                      }`}
+                                    >
+                                      <div
+                                        className={`h-full rounded-full ${
+                                          workedPct >= 100 ? 'bg-emerald-500' : 'bg-rose-400'
+                                        }`}
+                                        style={{ width: `${workedPct}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              ) : indicativeWorked !== null ? (
+                                <div
+                                  className="inline-flex flex-col items-end gap-1 leading-tight"
+                                  title="Tiempo acumulado indicativo hasta ahora"
+                                >
+                                  <div>
+                                    <span className="text-cyan-400">
+                                      ~{formatDuration(indicativeWorked)}
+                                    </span>
+                                    <span className="block text-[10px] font-semibold text-slate-400">
+                                      {isToday ? 'en curso' : 'sin cerrar'}
+                                    </span>
+                                  </div>
+                                  {entry.day_type === 'normal' && entry.target_minutes > 0 && (
+                                    <div
+                                      className={`w-16 h-1 rounded-full overflow-hidden ${
+                                        isDark ? 'bg-slate-800' : 'bg-slate-200'
+                                      }`}
+                                    >
+                                      <div
+                                        className="h-full rounded-full bg-cyan-400"
+                                        style={{ width: `${workedPct}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              <div className="flex flex-col items-start gap-0.5">
+                                {renderBalanceBadge(
+                                  balance,
+                                  false,
+                                  isToday && isRowWorking
+                                    ? 'working'
+                                    : isToday && isRowOnPause
+                                    ? 'pause'
+                                    : undefined
+                                )}
+                                {isToday && isRowOpen && entry.day_type === 'normal' ? (
+                                  showProjectedAt17 && todayLive?.projectedBalanceAt17 !== null ? (
+                                    <span
+                                      className={`text-[10px] font-bold tabular-nums ${
+                                        todayLive.projectedBalanceAt17 > 0
+                                          ? isDark
+                                            ? 'text-emerald-400'
+                                            : 'text-emerald-600'
+                                          : todayLive.projectedBalanceAt17 < 0
+                                          ? isDark
+                                            ? 'text-rose-400'
+                                            : 'text-rose-600'
+                                          : isDark
+                                          ? 'text-slate-400'
+                                          : 'text-slate-500'
+                                      }`}
+                                      title={`Saldo estimado si sales a las ${STANDARD_EXIT_LABEL} según los fichajes actuales`}
+                                    >
+                                      a las {STANDARD_EXIT_LABEL}:{' '}
+                                      {formatDuration(todayLive.projectedBalanceAt17, true)}
+                                    </span>
+                                  ) : stats.isFridayEarlyGoalActive &&
+                                    stats.todayIsFriday &&
+                                    !stats.isFridayClosed ? (
+                                    stats.fridayExitFor40h ? (
+                                      <span
+                                        className={`text-[10px] font-bold tabular-nums ${
+                                          isDark ? 'text-cyan-400' : 'text-cyan-600'
+                                        }`}
+                                      >
+                                        40h a las {stats.fridayExitFor40h}
+                                      </span>
+                                    ) : stats.fridayRemainingToday <= 0 ? (
+                                      <span
+                                        className={`text-[10px] font-bold ${
+                                          isDark ? 'text-emerald-400' : 'text-emerald-600'
+                                        }`}
+                                      >
+                                        40h cumplidas
+                                      </span>
+                                    ) : indicativeBalance !== null ? (
+                                      <span
+                                        className={`text-[10px] font-bold tabular-nums ${
+                                          indicativeBalance > 0
+                                            ? isDark
+                                              ? 'text-emerald-400'
+                                              : 'text-emerald-600'
+                                            : indicativeBalance < 0
+                                            ? isDark
+                                              ? 'text-rose-400'
+                                              : 'text-rose-600'
+                                            : isDark
+                                            ? 'text-slate-400'
+                                            : 'text-slate-500'
+                                        }`}
+                                      >
+                                        ahora: {formatDuration(indicativeBalance, true)}
+                                      </span>
+                                    ) : null
+                                  ) : indicativeBalance !== null ? (
+                                    <span
+                                      className={`text-[10px] font-bold tabular-nums ${
+                                        indicativeBalance > 0
+                                          ? isDark
+                                            ? 'text-emerald-400'
+                                            : 'text-emerald-600'
+                                          : indicativeBalance < 0
+                                          ? isDark
+                                            ? 'text-rose-400'
+                                            : 'text-rose-600'
+                                          : isDark
+                                          ? 'text-slate-400'
+                                          : 'text-slate-500'
+                                      }`}
+                                    >
+                                      ahora: {formatDuration(indicativeBalance, true)}
+                                    </span>
+                                  ) : null
+                                ) : (
+                                  indicativeBalance !== null && (
+                                    <span
+                                      className={`text-[10px] font-bold tabular-nums ${
+                                        indicativeBalance >= 0
+                                          ? 'text-emerald-400'
+                                          : 'text-slate-400'
+                                      }`}
+                                    >
+                                      indicativo: {formatDuration(indicativeBalance, true)}
+                                    </span>
+                                  )
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-5 whitespace-nowrap text-right">
+                              <div className="inline-flex items-center gap-1 sm:opacity-35 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openModalForEntry(entry);
+                                  }}
+                                  className={`p-2 rounded-xl text-slate-400 hover:text-cyan-400 transition-colors ${
+                                    isDark ? 'hover:bg-slate-800/70' : 'hover:bg-slate-200/70'
+                                  }`}
+                                  title="Editar"
+                                >
+                                  <Edit3 className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteEntry(entry);
+                                  }}
+                                  className={`p-2 rounded-xl text-slate-400 hover:text-rose-400 transition-colors ${
+                                    isDark ? 'hover:bg-slate-800/70' : 'hover:bg-slate-200/70'
+                                  }`}
+                                  title="Eliminar"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </React.Fragment>
                   );
                 })}
               </tbody>
