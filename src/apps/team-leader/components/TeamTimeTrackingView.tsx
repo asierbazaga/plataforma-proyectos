@@ -18,7 +18,6 @@ import {
   Briefcase,
   RefreshCw,
   Calendar,
-  List,
   BarChart2,
   MessageSquare,
 } from 'lucide-react';
@@ -181,14 +180,14 @@ function formatMonthYear(year: number, monthIndex: number): string {
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
-type HistoryViewMode = 'timeline' | 'chips' | 'calendar';
+type HistoryViewMode = 'timeline' | 'calendar';
 
 const HISTORY_VIEW_STORAGE_KEY = 'mecalux_time_history_view_v1';
 
 function readHistoryViewMode(): HistoryViewMode {
   try {
     const val = localStorage.getItem(HISTORY_VIEW_STORAGE_KEY);
-    if (val === 'timeline' || val === 'chips' || val === 'calendar') return val;
+    if (val === 'timeline' || val === 'calendar') return val;
   } catch {
     // Ignorar errores de almacenamiento
   }
@@ -1007,33 +1006,6 @@ export const TeamTimeTrackingView: React.FC = () => {
     await saveTodayPunches(updatedPunches, `Jornada cerrada a las ${now}`, baseEntry);
   };
 
-  // Cambiar rápido un tramo de hoy entre Trabajo y Pausa
-  const handleToggleTodayPunchType = async (punchId: string) => {
-    if (!currentUser?.id) return;
-    const { baseEntry, basePunches } = await resolveLatestTodayBase();
-    if (!baseEntry && basePunches.length === 0) return;
-    const updated = basePunches.map((p) =>
-      p.id === punchId
-        ? { ...p, type: (getPunchType(p) === 'pause' ? 'work' : 'pause') as TimePunchType }
-        : p
-    );
-    const target = updated.find((p) => p.id === punchId);
-    const newLabel = target && getPunchType(target) === 'pause' ? 'Pausa' : 'Trabajo';
-    await saveTodayPunches(updated, `Tramo cambiado a ${newLabel}`, baseEntry);
-  };
-
-  const handleRemoveTodayPunch = async (punchId: string) => {
-    if (!currentUser?.id) return;
-    const { baseEntry, basePunches } = await resolveLatestTodayBase();
-    if (!baseEntry && basePunches.length === 0) return;
-    const remaining = basePunches.filter((p) => p.id !== punchId);
-    if (remaining.length === 0 && baseEntry) {
-      await handleDeleteEntry(baseEntry);
-      return;
-    }
-    await saveTodayPunches(remaining, 'Tramo eliminado', baseEntry);
-  };
-
   const openModalForNew = (date = todayStr) => {
     const existing = entries.find((e) => e.entry_date === date);
     if (existing) {
@@ -1626,7 +1598,7 @@ export const TeamTimeTrackingView: React.FC = () => {
                 ) : null}
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Registra cada tramo como <strong>Trabajo</strong> o <strong>Pausa</strong> (también puedes pulsar su etiqueta abajo para cambiarlo).
+                Registra tu entrada, pausas y salida. Puedes ajustar los tramos en cualquier momento.
               </p>
             </div>
           </div>
@@ -1730,89 +1702,10 @@ export const TeamTimeTrackingView: React.FC = () => {
           </div>
         </div>
 
-        {/* Línea temporal de tramos de hoy */}
-        {todayPunches.length > 0 && (
-          <div className={`p-3.5 rounded-2xl border space-y-2.5 ${subCardBg}`}>
-            <div className="flex flex-wrap items-center gap-2">
-              {todayPunches.map((punch, idx) => {
-                const segStart = timeToMinutes(punch.start);
-                const resolvedEnd = resolvePunchEnd(punch.end);
-                const segEnd = timeToMinutes(resolvedEnd ?? nowTime);
-                const segMins =
-                  segStart !== null && segEnd !== null && segEnd > segStart ? segEnd - segStart : 0;
-                const isPause = getPunchType(punch) === 'pause';
-
-                // Hueco sin fichar respecto al tramo anterior
-                let gapMins = 0;
-                if (idx > 0) {
-                  const prevEnd = timeToMinutes(resolvePunchEnd(todayPunches[idx - 1].end));
-                  if (prevEnd !== null && segStart !== null && segStart > prevEnd) {
-                    gapMins = segStart - prevEnd;
-                  }
-                }
-
-                return (
-                  <React.Fragment key={punch.id}>
-                    {idx > 0 && gapMins > 0 && (
-                      <span
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20 text-[11px] font-bold"
-                        title="Tiempo sin fichar entre tramos (se suma a Pausas)"
-                      >
-                        <Coffee className="w-3 h-3" />
-                        Pausa {formatDuration(gapMins)}
-                      </span>
-                    )}
-                    <div
-                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs ${
-                        isPause
-                          ? 'bg-amber-950/30 border-amber-500/35'
-                          : 'bg-slate-900/90 border-slate-700/80'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => handleToggleTodayPunchType(punch.id)}
-                        title="Haz clic para cambiar entre Trabajo y Pausa"
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-extrabold uppercase transition-colors ${
-                          isPause
-                            ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 hover:bg-amber-500/30'
-                            : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30 hover:bg-cyan-500/25'
-                        }`}
-                      >
-                        {isPause ? <Coffee className="w-3 h-3" /> : <Briefcase className="w-3 h-3" />}
-                        <span>{isPause ? 'Pausa' : 'Trabajo'}</span>
-                        {punch.label ? <span className="normal-case opacity-85">· {punch.label}</span> : null}
-                      </button>
-                      <span className="font-mono font-bold text-white">
-                        {punch.start} →{' '}
-                        {punch.end || (
-                          <span className={isPause ? 'text-amber-400' : 'text-emerald-400'}>en curso</span>
-                        )}
-                      </span>
-                      <span className={`text-[11px] font-bold ${isPause ? 'text-amber-400' : 'text-cyan-400'}`}>
-                        ({formatDuration(segMins)})
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveTodayPunch(punch.id)}
-                        className="text-slate-500 hover:text-rose-400 transition-colors"
-                        title="Eliminar tramo"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </React.Fragment>
-                );
-              })}
-            </div>
-
-            {todayLive && (
-              <div
-                className={`flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-2 border-t text-[11px] text-slate-400 ${
-                  isDark ? 'border-slate-800/70' : 'border-slate-200'
-                }`}
-              >
+        {/* Resumen en vivo de hoy */}
+        {todayPunches.length > 0 && todayLive && (
+          <div className={`px-3.5 py-2.5 rounded-2xl border ${subCardBg}`}>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-400">
                 <span>
                   Trabajado hoy:{' '}
                   <strong className="text-emerald-400">{formatDuration(todayLive.workedSoFar)}</strong>
@@ -1909,7 +1802,6 @@ export const TeamTimeTrackingView: React.FC = () => {
                   </span>
                 )}
               </div>
-            )}
           </div>
         )}
       </div>
@@ -1940,7 +1832,6 @@ export const TeamTimeTrackingView: React.FC = () => {
               {(
                 [
                   { id: 'timeline', label: 'Timeline', Icon: BarChart2 },
-                  { id: 'chips', label: 'Tramos', Icon: List },
                   { id: 'calendar', label: 'Calendario', Icon: Calendar },
                 ] as const
               ).map(({ id, label, Icon }) => {
@@ -2459,31 +2350,27 @@ export const TeamTimeTrackingView: React.FC = () => {
                 >
                   <th className="py-3.5 px-5">Fecha</th>
                   <th className="py-3.5 px-4 min-w-[290px]">
-                    {historyView === 'timeline' ? (
-                      <div className="flex items-center gap-2.5">
-                        <span className="w-14 pr-1 text-right flex-shrink-0">Entrada</span>
-                        <div className="relative flex-1 h-4 font-mono text-[10px] font-semibold text-slate-500">
-                          {timelineAxis.ticks.map((tick) => (
-                            <span
-                              key={tick.mins}
-                              className={`absolute top-0 tabular-nums ${
-                                tick.pct < 8
-                                  ? 'translate-x-0'
-                                  : tick.pct > 92
-                                  ? '-translate-x-full'
-                                  : '-translate-x-1/2'
-                              }`}
-                              style={{ left: `${tick.pct}%` }}
-                            >
-                              {tick.label}
-                            </span>
-                          ))}
-                        </div>
-                        <span className="w-14 flex-shrink-0">Salida</span>
+                    <div className="flex items-center gap-2.5">
+                      <span className="w-14 pr-1 text-right flex-shrink-0">Entrada</span>
+                      <div className="relative flex-1 h-4 font-mono text-[10px] font-semibold text-slate-500">
+                        {timelineAxis.ticks.map((tick) => (
+                          <span
+                            key={tick.mins}
+                            className={`absolute top-0 tabular-nums ${
+                              tick.pct < 8
+                                ? 'translate-x-0'
+                                : tick.pct > 92
+                                ? '-translate-x-full'
+                                : '-translate-x-1/2'
+                            }`}
+                            style={{ left: `${tick.pct}%` }}
+                          >
+                            {tick.label}
+                          </span>
+                        ))}
                       </div>
-                    ) : (
-                      'Tramos / Horario'
-                    )}
+                      <span className="w-14 flex-shrink-0">Salida</span>
+                    </div>
                   </th>
                   <th className="py-3.5 px-4 text-right">Pausas</th>
                   <th className="py-3.5 px-4 text-right">Trabajado</th>
@@ -2792,7 +2679,7 @@ export const TeamTimeTrackingView: React.FC = () => {
                                 >
                                   {DAY_TYPE_LABELS[entry.day_type]}
                                 </span>
-                              ) : historyView === 'timeline' ? (
+                              ) : (
                                 <div className="min-w-[290px] flex items-center gap-2.5">
                                   <span className="w-14 pr-1 text-right font-mono text-[11px] font-bold tabular-nums flex-shrink-0">
                                     {firstStart || '—'}
@@ -2881,65 +2768,6 @@ export const TeamTimeTrackingView: React.FC = () => {
                                   >
                                     {lastResolvedEnd || (isRowOpen ? 'ahora' : '—')}
                                   </span>
-                                </div>
-                              ) : (
-                                <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs">
-                                  {segments.map((seg) => {
-                                    if (seg.kind === 'pause' || seg.kind === 'gap') {
-                                      const pauseTitle = `${
-                                        seg.label || 'Pausa'
-                                      }: ${seg.start} → ${seg.end || 'En curso'} (${formatDuration(
-                                        seg.durationMins
-                                      )})`;
-                                      return (
-                                        <span
-                                          key={seg.id}
-                                          title={pauseTitle}
-                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-sans font-bold ${
-                                            seg.isOpen
-                                              ? isDark
-                                                ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
-                                                : 'bg-amber-100 border-amber-400 text-amber-900'
-                                              : isDark
-                                              ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
-                                              : 'bg-amber-50 border-amber-300 text-amber-800'
-                                          }`}
-                                        >
-                                          <Coffee className="w-3 h-3 flex-shrink-0" />
-                                          <span className="tabular-nums">
-                                            {seg.label ? `${seg.label} ` : ''}
-                                            {seg.isOpen
-                                              ? `${seg.start}→ahora`
-                                              : formatDuration(seg.durationMins)}
-                                          </span>
-                                        </span>
-                                      );
-                                    }
-
-                                    return (
-                                      <span
-                                        key={seg.id}
-                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border tabular-nums ${
-                                          seg.isOpen
-                                            ? isDark
-                                              ? 'bg-emerald-500/15 border-emerald-400/55 text-emerald-200'
-                                              : 'bg-emerald-100 border-emerald-400 text-emerald-900'
-                                            : isDark
-                                            ? 'bg-slate-800/80 border-slate-700/60'
-                                            : 'bg-slate-100 border-slate-300 text-slate-800'
-                                        }`}
-                                      >
-                                        {seg.label && (
-                                          <span className="font-sans text-[10px] font-bold text-cyan-400">
-                                            {seg.label}:
-                                          </span>
-                                        )}
-                                        <span>
-                                          {seg.start} → {seg.isOpen ? 'En curso' : seg.end}
-                                        </span>
-                                      </span>
-                                    );
-                                  })}
                                 </div>
                               )}
                             </td>
